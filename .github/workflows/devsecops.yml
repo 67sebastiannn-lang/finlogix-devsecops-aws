@@ -1,0 +1,74 @@
+name: FinLogix DevSecOps Pipeline
+
+on:
+  push:
+    branches: [ main ]
+
+jobs:
+  security-gates:
+    name: Shift-Left Security Gates (Gitleaks, Checkov, Trivy)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Gate 1 - Gitleaks (Deteccion de secretos en codigo)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Gate 2 - Checkov (Auditoria IaC CloudFormation)
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          directory: infra
+          framework: cloudformation
+          soft_fail: false
+
+      - name: Construir imagenes Docker no-root
+        run: |
+          docker build -t logixportal-frontend:latest ./frontend
+          docker build -t logixpay-backend:latest ./backend
+
+      - name: Gate 3 - Trivy (Escaneo de vulnerabilidades CRITICAL)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: 'logixpay-backend:latest'
+          format: 'table'
+          exit-code: '1'
+          ignore-unfixed: true
+          vuln-type: 'os,library'
+          severity: 'CRITICAL'
+
+  deploy-aws:
+    name: Despliegue Automatizado CloudFormation en AWS
+    needs: security-gates
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar credenciales AWS Academy
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: us-east-1
+
+      - name: Desplegar Stack FinLogix en CloudFormation
+        run: |
+          aws cloudformation deploy \
+            --stack-name FinLogix-Prod-Stack \
+            --template-file infra/template.yaml \
+            --parameter-overrides ApiSecretValue="${{ secrets.API_SECRET_KEY }}" \
+            --capabilities CAPABILITY_IAM \
+            --no-fail-on-empty-changeset
+
+      - name: Obtener URL del Application Load Balancer
+        run: |
+          aws cloudformation describe-stacks \
+            --stack-name FinLogix-Prod-Stack \
+            --query "Stacks[0].Outputs" \
+            --output table
