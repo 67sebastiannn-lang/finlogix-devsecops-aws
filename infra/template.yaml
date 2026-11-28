@@ -1,0 +1,353 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: FinLogix Austral SpA - Arquitectura Multi-AZ DevSecOps
+
+Parameters:
+  ApiSecretValue:
+    Type: String
+    NoEcho: true
+    Description: Secreto inyectado desde GitHub Secrets hacia SSM
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+Resources:
+  FinLogixVPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.20.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: FinLogix-VPC
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+
+  AttachGateway:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref FinLogixVPC
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref FinLogixVPC
+      CidrBlock: 10.20.1.0/24
+      AvailabilityZone: us-east-1a
+      MapPublicIpOnLaunch: true
+
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref FinLogixVPC
+      CidrBlock: 10.20.2.0/24
+      AvailabilityZone: us-east-1b
+      MapPublicIpOnLaunch: true
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref FinLogixVPC
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: AttachGateway
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  SubnetRouteAssoc1:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet1
+      RouteTableId: !Ref PublicRouteTable
+
+  SubnetRouteAssoc2:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet2
+      RouteTableId: !Ref PublicRouteTable
+
+  ALBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Permite HTTP publico solo al ALB
+      VpcId: !Ref FinLogixVPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+
+  AppSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: SG encadenado - solo acepta trafico desde el ALB
+      VpcId: !Ref FinLogixVPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          SourceSecurityGroupId: !Ref ALBSecurityGroup
+        - IpProtocol: tcp
+          FromPort: 5000
+          ToPort: 5000
+          SourceSecurityGroupId: !Ref ALBSecurityGroup
+
+  ApiSecretParam:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: /finlogix/prod/api-secret
+      Type: String
+      Value: !Ref ApiSecretValue
+
+  AuditAndBackupBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  AuditBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref AuditAndBackupBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AWSCloudTrailAclCheck
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: s3:GetBucketAcl
+            Resource: !GetAtt AuditAndBackupBucket.Arn
+          - Sid: AWSCloudTrailWrite
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: s3:PutObject
+            Resource: !Sub '${AuditAndBackupBucket.Arn}/AWSLogs/${AWS::AccountId}/*'
+            Condition:
+              StringEquals:
+                s3:x-amz-acl: bucket-owner-full-control
+
+  FinLogixTrail:
+    Type: AWS::CloudTrail::Trail
+    DependsOn: AuditBucketPolicy
+    Properties:
+      TrailName: FinLogix-Audit-Trail
+      S3BucketName: !Ref AuditAndBackupBucket
+      IsLogging: true
+      IncludeGlobalServiceEvents: true
+
+  FinLogixALB:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: FinLogix-ALB
+      Subnets:
+        - !Ref PublicSubnet1
+        - !Ref PublicSubnet2
+      SecurityGroups:
+        - !Ref ALBSecurityGroup
+      Scheme: internet-facing
+
+  FrontendTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref FinLogixVPC
+      Port: 8080
+      Protocol: HTTP
+      HealthCheckPath: /
+
+  BackendTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref FinLogixVPC
+      Port: 5000
+      Protocol: HTTP
+      HealthCheckPath: /health
+
+  ALBListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref FinLogixALB
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref FrontendTargetGroup
+
+  BackendListenerRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref ALBListener
+      Priority: 10
+      Conditions:
+        - Field: path-pattern
+          Values:
+            - /api/*
+            - /health
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref BackendTargetGroup
+
+  AppNodeAZ1:
+    Type: AWS::EC2::Instance
+    DependsOn: ApiSecretParam
+    Properties:
+      InstanceType: t3.micro
+      ImageId: !Ref LatestAmiId
+      SubnetId: !Ref PublicSubnet1
+      SecurityGroupIds:
+        - !Ref AppSecurityGroup
+      IamInstanceProfile: LabInstanceProfile
+      MetadataOptions:
+        HttpTokens: required
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          dnf update -y
+          dnf install -y docker python3-pip
+          systemctl enable --now docker
+          SECRET=$(aws ssm get-parameter --name "/finlogix/prod/api-secret" --with-decryption --query "Parameter.Value" --output text --region ${AWS::Region})
+          mkdir -p /opt/app
+          cat << 'EOF' > /opt/app/index.html
+          <!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"><title>LogixPortal</title></head>
+          <body><h1>LogixPortal - FinLogix Austral SpA (Nodo AZ-1a)</h1>
+          <button onclick="fetch('/api/v1/liquidaciones',{headers:{'Authorization':'Bearer demo-token-finlogix'}}).then(r=>r.json()).then(d=>document.getElementById('out').textContent=JSON.stringify(d,null,2))">Consultar Liquidaciones</button>
+          <pre id="out"></pre></body></html>
+          EOF
+          docker run -d --name frontend -p 8080:8080 -v /opt/app/index.html:/usr/share/nginx/html/index.html:ro nginxinc/nginx-unprivileged:1.27-alpine
+          cat << 'EOF' > /opt/app/app.py
+          import os
+          from flask import Flask, jsonify, request
+          app = Flask(__name__)
+          KEY = os.environ.get("API_SECRET_KEY", "")
+          @app.route("/health")
+          def health(): return jsonify({"status": "healthy", "node": "AZ-1a"}), 200
+          @app.route("/api/v1/auth/login", methods=["POST"])
+          def login():
+              d = request.get_json(silent=True) or {}
+              if d.get("usuario") == "transportista" and KEY: return jsonify({"token": "demo-token-finlogix"}), 200
+              return jsonify({"error": "No autorizado"}), 401
+          @app.route("/api/v1/liquidaciones")
+          def liq():
+              if not request.headers.get("Authorization","").startswith("Bearer "): return jsonify({"error": "No autorizado"}), 401
+              return jsonify({"nodo": "AZ-1a", "liquidaciones": [{"guia": "GDE-4012", "monto_clp": 850000, "estado": "Autorizada"}]}), 200
+          EOF
+          cat << 'EOF' > /opt/app/Dockerfile
+          FROM python:3.12-alpine
+          RUN addgroup -S appgroup && adduser -S appuser -G appgroup
+          WORKDIR /app
+          RUN pip install --no-cache-dir flask==3.0.3 gunicorn==22.0.0
+          COPY --chown=appuser:appgroup app.py .
+          USER appuser
+          EXPOSE 5000
+          CMD ["gunicorn", "-b", "0.0.0.0:5000", "app:app"]
+          EOF
+          docker build -t logixpay-api /opt/app
+          docker run -d --name backend -p 5000:5000 -e API_SECRET_KEY="$SECRET" logixpay-api
+
+  AppNodeAZ2:
+    Type: AWS::EC2::Instance
+    DependsOn: ApiSecretParam
+    Properties:
+      InstanceType: t3.micro
+      ImageId: !Ref LatestAmiId
+      SubnetId: !Ref PublicSubnet2
+      SecurityGroupIds:
+        - !Ref AppSecurityGroup
+      IamInstanceProfile: LabInstanceProfile
+      MetadataOptions:
+        HttpTokens: required
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          dnf update -y
+          dnf install -y docker python3-pip
+          systemctl enable --now docker
+          SECRET=$(aws ssm get-parameter --name "/finlogix/prod/api-secret" --with-decryption --query "Parameter.Value" --output text --region ${AWS::Region})
+          mkdir -p /opt/app
+          cat << 'EOF' > /opt/app/index.html
+          <!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"><title>LogixPortal</title></head>
+          <body><h1>LogixPortal - FinLogix Austral SpA (Nodo AZ-1b)</h1>
+          <button onclick="fetch('/api/v1/liquidaciones',{headers:{'Authorization':'Bearer demo-token-finlogix'}}).then(r=>r.json()).then(d=>document.getElementById('out').textContent=JSON.stringify(d,null,2))">Consultar Liquidaciones</button>
+          <pre id="out"></pre></body></html>
+          EOF
+          docker run -d --name frontend -p 8080:8080 -v /opt/app/index.html:/usr/share/nginx/html/index.html:ro nginxinc/nginx-unprivileged:1.27-alpine
+          cat << 'EOF' > /opt/app/app.py
+          import os
+          from flask import Flask, jsonify, request
+          app = Flask(__name__)
+          KEY = os.environ.get("API_SECRET_KEY", "")
+          @app.route("/health")
+          def health(): return jsonify({"status": "healthy", "node": "AZ-1b"}), 200
+          @app.route("/api/v1/auth/login", methods=["POST"])
+          def login():
+              d = request.get_json(silent=True) or {}
+              if d.get("usuario") == "transportista" and KEY: return jsonify({"token": "demo-token-finlogix"}), 200
+              return jsonify({"error": "No autorizado"}), 401
+          @app.route("/api/v1/liquidaciones")
+          def liq():
+              if not request.headers.get("Authorization","").startswith("Bearer "): return jsonify({"error": "No autorizado"}), 401
+              return jsonify({"nodo": "AZ-1b", "liquidaciones": [{"guia": "GDE-4019", "monto_clp": 620000, "estado": "Pagada"}]}), 200
+          EOF
+          cat << 'EOF' > /opt/app/Dockerfile
+          FROM python:3.12-alpine
+          RUN addgroup -S appgroup && adduser -S appuser -G appgroup
+          WORKDIR /app
+          RUN pip install --no-cache-dir flask==3.0.3 gunicorn==22.0.0
+          COPY --chown=appuser:appgroup app.py .
+          USER appuser
+          EXPOSE 5000
+          CMD ["gunicorn", "-b", "0.0.0.0:5000", "app:app"]
+          EOF
+          docker build -t logixpay-api /opt/app
+          docker run -d --name backend -p 5000:5000 -e API_SECRET_KEY="$SECRET" logixpay-api
+
+  RegisterFrontendTargets:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroupAttachment
+    Properties:
+      TargetGroupArn: !Ref FrontendTargetGroup
+      TargetId: !Ref AppNodeAZ1
+      Port: 8080
+
+  RegisterFrontendTargets2:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroupAttachment
+    Properties:
+      TargetGroupArn: !Ref FrontendTargetGroup
+      TargetId: !Ref AppNodeAZ2
+      Port: 8080
+
+  RegisterBackendTargets:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroupAttachment
+    Properties:
+      TargetGroupArn: !Ref BackendTargetGroup
+      TargetId: !Ref AppNodeAZ1
+      Port: 5000
+
+  RegisterBackendTargets2:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroupAttachment
+    Properties:
+      TargetGroupArn: !Ref BackendTargetGroup
+      TargetId: !Ref AppNodeAZ2
+      Port: 5000
+
+Outputs:
+  ALBDNSName:
+    Description: URL publica del Application Load Balancer
+    Value: !Sub 'http://${FinLogixALB.DNSName}'
+  AuditBucketName:
+    Description: Bucket S3 cifrado para CloudTrail y respaldos
+    Value: !Ref AuditAndBackupBucket
