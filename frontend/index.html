@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <title>LogixPortal - FinLogix Austral SpA</title>
+</head>
+<body>
+  <h1>LogixPortal - Portal de Transportistas y Clientes</h1>
+  <p>Arquitectura Multi-AZ en Alta Disponibilidad (AWS ALB + EC2 + Docker No-Root)</p>
+  <button onclick="consultarLiquidaciones()">Consultar Liquidaciones</button>
+  <pre id="salida"></pre>
+  <script>
+    async function consultarLiquidaciones() {
+      const res = await fetch('/api/v1/liquidaciones', {
+        headers: { 'Authorization': 'Bearer demo-token-finlogix' }
+      });
+      document.getElementById('salida').textContent = JSON.stringify(await res.json(), null, 2);
+    }
+  </script>
+</body>
+</html>
