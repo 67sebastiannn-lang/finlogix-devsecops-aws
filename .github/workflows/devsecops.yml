@@ -32,7 +32,7 @@ jobs:
           docker build -t logixpay-backend:latest ./backend
 
       - name: Gate 3 - Trivy (Escaneo de vulnerabilidades CRITICAL)
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@master
         with:
           image-ref: 'logixpay-backend:latest'
           format: 'table'
