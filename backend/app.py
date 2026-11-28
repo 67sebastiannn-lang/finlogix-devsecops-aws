@@ -1,5 +1,4 @@
 import os
-AWS_SECRET_KEY = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYz987654321"
 from flask import Flask, jsonify, request
 
 app = Flask(__name__)
