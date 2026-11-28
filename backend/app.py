@@ -1,4 +1,5 @@
 import os
+AWS_TEST_KEY = "AKIAIOSFODNN7EXAMPLE"
 from flask import Flask, jsonify, request
 
 app = Flask(__name__)
