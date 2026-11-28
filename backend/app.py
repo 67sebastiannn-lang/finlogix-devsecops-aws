@@ -1,5 +1,5 @@
 import os
-AWS_TEST_KEY = "AKIAIOSFODNN7EXAMPLE"
+AWS_SECRET_KEY = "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"
 from flask import Flask, jsonify, request
 
 app = Flask(__name__)
